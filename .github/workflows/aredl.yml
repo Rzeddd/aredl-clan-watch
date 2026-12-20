@@ -2,8 +2,13 @@ name: Surveillance clan AREDL
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # toutes les 10 minutes (GitHub peut retarder un peu)
-  workflow_dispatch:           # permet aussi de le lancer a la main
+    - cron: "*/10 * * * *"   # filet de securite, le declenchement principal vient de cron-job.org
+  workflow_dispatch:           # lancement manuel ou par cron-job.org
+    inputs:
+      silent:
+        description: 'Mode silencieux : met la memoire a jour sans rien annoncer (rattrapage)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write              # pour sauvegarder seen_records.json dans le depot
@@ -33,6 +38,7 @@ jobs:
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           PING: ${{ secrets.PING }}
+          SILENT: ${{ inputs.silent }}
 
       - name: Sauvegarder la memoire des records vus
         if: always()
