@@ -9,6 +9,9 @@ Important : l'API ne liste qu'UNE entree par niveau pour le clan, avec un compte
 seul le compteur augmente. Le script detecte cette hausse, puis demande la liste
 complete des victoires du clan sur ce niveau pour annoncer la nouvelle.
 
+Route utilisee (depuis decembre 2026) : /v2/api/{aredl|arepl}/profile/clan/{id}
+Attention : le /v2 est obligatoire, l'ancienne route redirige mal et tombe sur un blocage.
+
 Installation :
     pip install requests
 
@@ -17,6 +20,7 @@ Configuration (variables d'environnement, ou modifie les valeurs ci-dessous) :
     PING          Ce qui est ping : "<@&ID_DU_ROLE>" pour un role, "" pour personne
     CLAN_ID       Identifiant du clan (deja rempli pour TAF)
     CHECK_EVERY   Delai entre deux verifications, en secondes (600 par defaut)
+    SILENT        "true" : met la memoire a jour sans rien annoncer (rattrapage)
 
 Lancement :
     python aredl_clan_watch.py            # tourne en continu
@@ -50,15 +54,45 @@ SOURCES = {"Classic": "aredl", "Platformer": "arepl"}
 CHECK_EVERY_SECONDS = int(os.getenv("CHECK_EVERY", "600"))
 STATE_FILE = Path(os.getenv("STATE_FILE", "seen_records.json"))
 DRY_RUN = os.getenv("DRY_RUN") == "1"
-HEADERS = {"User-Agent": "aredl-clan-watch/1.2"}
+SILENT = os.getenv("SILENT", "").lower() == "true"
+HEADERS = {"User-Agent": "aredl-clan-watch/1.3"}
 
 # ------------------------------------------------------------------ CODE ----
 
 
 def api_get(path):
     response = requests.get(f"{API_BASE}/{path}", headers=HEADERS, timeout=20)
+    if response.history:  # signale une redirection : c'est ce qui a casse le script en decembre
+        print(f"Redirection : {path} -> {response.url}", file=sys.stderr)
+    if response.status_code == 403:
+        raise RuntimeError(
+            f"403 interdit (probable blocage du pare-feu Cloudflare) pour {response.url}"
+        )
     response.raise_for_status()
     return response.json()
+
+
+def clan_path(kind):
+    return f"{kind}/profile/clan/{CLAN_ID}"
+
+
+def fetch_level_victors(kind, level_id):
+    """Victoires du clan sur un niveau. Essaie la route recente, puis l'ancienne."""
+    paths = [
+        f"{kind}/profile/clan/{CLAN_ID}/levels/{level_id}/records",
+        f"{kind}/clan/{CLAN_ID}/levels/{level_id}/records",
+    ]
+    last_error = None
+    for path in paths:
+        try:
+            victors = api_get(path)
+        except Exception as error:
+            last_error = error
+            continue
+        if isinstance(victors, list):
+            return victors
+        last_error = ValueError("reponse inattendue (ce n'est pas une liste)")
+    raise last_error
 
 
 def describe(label, record):
@@ -136,11 +170,18 @@ def post_to_discord(content, mentions=("roles", "users", "everyone")):
 
 
 def check_source(label, kind, state):
-    data = api_get(f"{kind}/clan/{CLAN_ID}")
+    data = api_get(clan_path(kind))
+    records = data.get("records") if isinstance(data, dict) else None
+    if not isinstance(records, list):
+        received = sorted(data)[:12] if isinstance(data, dict) else type(data).__name__
+        raise ValueError(f"Reponse inattendue de l'API (champs recus : {received}).")
     entries = [
-        e for e in data.get("records", [])
+        e for e in records
         if e.get("id") and (e.get("level") or {}).get("id")
     ]
+    known_levels = (state.get(label) or {}).get("counts")
+    if not entries and known_levels:
+        raise ValueError("L'API renvoie une liste vide alors que le clan a deja des records : reponse ignoree.")
 
     if label not in state:
         # Premier passage : on memorise l'existant sans rien envoyer.
@@ -164,6 +205,14 @@ def check_source(label, kind, state):
         }
         save_state(state)
 
+    if SILENT:
+        # Rattrapage : on aligne la memoire sur l'etat actuel de l'API, sans rien annoncer.
+        st["ids"].update(e["id"] for e in entries)
+        st["counts"].update({e["level"]["id"]: e.get("completion_count") or 1 for e in entries})
+        save_state(state)
+        print(f"[{label}] Mode silencieux : {len(entries)} niveaux mis a jour, rien envoye.")
+        return
+
     pending = []         # records a annoncer : (date, record)
     count_updates = {}   # niveau -> nouveau compteur, applique une fois les envois faits
 
@@ -184,7 +233,7 @@ def check_source(label, kind, state):
             candidates = [entry]
         else:
             try:
-                victors = api_get(f"{kind}/clan/{CLAN_ID}/levels/{level_id}/records")
+                victors = fetch_level_victors(kind, level_id)
             except Exception as error:  # on reessaiera au prochain passage
                 print(f"[{label}] Detail indisponible pour {level.get('name')} : {error}",
                       file=sys.stderr)
@@ -201,7 +250,7 @@ def check_source(label, kind, state):
 
     pending.sort(key=lambda item: item[0])
     for _, record in pending:
-        content = f"Nouveau record dans le clan !\n{describe(label, record)}"
+        content = f"{PING} Nouveau record dans le clan !\n{describe(label, record)}"
         post_to_discord(content.strip())
         st["ids"].add(record["id"])
         save_state(state)  # sauvegarde apres chaque envoi pour ne jamais doubler
